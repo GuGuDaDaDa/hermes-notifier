@@ -57,6 +57,11 @@ config_schema:
     label: Worker timeout (seconds)
     description: Maximum seconds to wait for each research worker LLM completion.
     default: 120
+  worker_structured_output:
+    type: string
+    label: Worker structured output
+    description: Structured JSON strategy for Stage 2 research workers (auto, json_schema, json_object, or prompt). auto uses json_schema first and falls back to plain-prompt JSON extraction on schema or format failure.
+    default: "auto"
   log_level:
     type: string
     label: Log level

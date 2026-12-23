@@ -17,10 +17,23 @@ from .schemas import WORKER1_OPPORTUNITIES_SCHEMA, WORKER2_PREPARED_SCHEMA
 
 WORKER_TEMPERATURE = 0.1
 DEFAULT_WORKER_TIMEOUT_SECONDS = 120.0
+STRUCTURED_OUTPUT_MODES = ("auto", "json_schema", "json_object", "prompt")
+DEFAULT_STRUCTURED_OUTPUT_MODE = "auto"
+WORKER_STRUCTURED_INSTRUCTIONS = (
+    "Analyze the supplied snapshot and return a single raw JSON object matching "
+    "the output contract in the system prompt."
+)
+MAX_REPAIR_RAW_CHARS = 6000
 SOURCE_RE = re.compile(r"\[source:(\d+)\]")
 # ``${VAR}`` / ``${env:VAR}`` — the shape config.yaml leaves verbatim when the
 # referenced variable is unset in the reading process.
 _ENV_REF_RE = re.compile(r"\$\{([^}]*)\}")
+_REASONING_BLOCK_RE = re.compile(
+    r"<(?:think|thought|reasoning)\b[^>]*>.*?</(?:think|thought|reasoning)>",
+    re.IGNORECASE | re.DOTALL,
+)
+_FENCED_BLOCK_RE = re.compile(r"```[^\n]*\n(.*?)```", re.DOTALL)
+_UNCLOSED_FENCE_RE = re.compile(r"```(?:json|jsonc)?\s*(\{.*)", re.IGNORECASE | re.DOTALL)
 _HOST_LLM: Any = None
 
 PROMPTS_DIR = Path(__file__).resolve().parent / "prompts"
@@ -196,6 +209,12 @@ def _extract_non_interference(preferences: str) -> str:
     return "\n".join(lines[start:end]).strip()
 
 
+def normalize_structured_output_mode(value: Any) -> str:
+    """Normalize worker structured-output strategy; unknown values fall back to ``auto``."""
+    mode = str(value or "").strip().lower()
+    return mode if mode in STRUCTURED_OUTPUT_MODES else DEFAULT_STRUCTURED_OUTPUT_MODE
+
+
 def _worker1_input(snapshot_dir: Path, preferences_path: Path) -> str:
     conversation = _read_text(snapshot_dir / "conversation.md")
     tracking = _read_text(snapshot_dir / "tracking.md")
@@ -208,6 +227,10 @@ def _worker1_input(snapshot_dir: Path, preferences_path: Path) -> str:
             "## tracking.md\n\n" + tracking.rstrip(),
             "## scheduled-crons.md\n\n" + scheduled.rstrip(),
             "## Non-interference rules from preferences\n\n" + rules,
+            "## Output format reminder\n\n"
+            "Return a single raw JSON object only (no markdown fences or prose) using "
+            'exact top-level keys "tracking_upserts" and "candidates".\n'
+            'Empty result: {"tracking_upserts": [], "candidates": []}',
         ]
     )
 
@@ -223,24 +246,223 @@ def _worker2_input(snapshot_dir: Path) -> str:
             "## memory.md\n\n" + memory.rstrip(),
             "## context.md\n\n" + context.rstrip(),
             "## sent.md\n\n" + sent.rstrip(),
+            "## Output format reminder\n\n"
+            "Return a single raw JSON object only (no markdown fences or prose) using "
+            'exact top-level key "candidates" (each item includes "draft").\n'
+            'Empty result: {"candidates": []}',
         ]
     )
 
 
+def _strip_reasoning_blocks(text: str) -> str:
+    """Drop UTF-8 BOM and closed reasoning tags before JSON extraction."""
+    cleaned = text.lstrip("\ufeff")
+    cleaned = _REASONING_BLOCK_RE.sub("", cleaned)
+    return cleaned.strip()
+
+
+def _strip_trailing_commas(text: str) -> str:
+    """Remove trailing commas before ``}`` or ``]`` outside JSON string literals."""
+    out: list[str] = []
+    in_string = False
+    escaped = False
+    length = len(text)
+    index = 0
+    while index < length:
+        ch = text[index]
+        if in_string:
+            out.append(ch)
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            index += 1
+            continue
+        if ch == '"':
+            in_string = True
+            out.append(ch)
+            index += 1
+            continue
+        if ch == ",":
+            lookahead = index + 1
+            while lookahead < length and text[lookahead] in " \t\r\n":
+                lookahead += 1
+            if lookahead < length and text[lookahead] in "}]":
+                index += 1
+                continue
+        out.append(ch)
+        index += 1
+    return "".join(out)
+
+
+def _decode_json_object(candidate: str) -> dict[str, Any] | None:
+    """Parse one candidate string as a JSON object, retrying once without trailing commas."""
+    text = candidate.strip()
+    if not text:
+        return None
+    try:
+        parsed = json.loads(text)
+    except (TypeError, ValueError):
+        try:
+            parsed = json.loads(_strip_trailing_commas(text))
+        except (TypeError, ValueError):
+            return None
+    return dict(parsed) if isinstance(parsed, Mapping) else None
+
+
+def _find_balanced_object_end(text: str, start: int) -> int | None:
+    """Return index right after the matching ``}`` for ``text[start] == '{'``."""
+    depth = 0
+    in_string = False
+    escaped = False
+    for index in range(start, len(text)):
+        ch = text[index]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return index + 1
+    return None
+
+
+def _extract_balanced_json_objects(text: str) -> list[dict[str, Any]]:
+    """Scan *text* for balanced JSON objects without being fooled by braces inside strings."""
+    decoder = json.JSONDecoder()
+    objects: list[dict[str, Any]] = []
+    index = 0
+    length = len(text)
+    while index < length:
+        brace = text.find("{", index)
+        if brace < 0:
+            break
+        try:
+            parsed, end = decoder.raw_decode(text, brace)
+        except ValueError:
+            end = _find_balanced_object_end(text, brace)
+            if end is None:
+                index = brace + 1
+                continue
+            decoded = _decode_json_object(text[brace:end])
+            if decoded is not None:
+                objects.append(decoded)
+                index = end
+                continue
+            index = brace + 1
+            continue
+        if isinstance(parsed, Mapping):
+            objects.append(dict(parsed))
+        index = end
+    return objects
+
+
+def _extract_fenced_blocks(text: str) -> list[str]:
+    """Return bodies of closed markdown code fences in *text*."""
+    return [match.group(1).strip() for match in _FENCED_BLOCK_RE.finditer(text)]
+
+
+def _pick_preferred_object(
+    objects: list[dict[str, Any]],
+    preferred_keys: tuple[str, ...],
+) -> dict[str, Any] | None:
+    """Return the last object carrying any preferred key (handles example-then-answer)."""
+    for obj in reversed(objects):
+        if any(key in obj for key in preferred_keys):
+            return obj
+    return None
+
+
+def _extract_json_object(
+    text: str,
+    *,
+    preferred_keys: tuple[str, ...] = ("candidates",),
+) -> dict[str, Any]:
+    """Extract a JSON object from raw, reasoning-wrapped, fenced, or prose-padded text."""
+    cleaned = _strip_reasoning_blocks(text)
+    if not cleaned:
+        raise WorkerOutputError("worker response was empty")
+    direct = _decode_json_object(cleaned)
+    if direct is not None:
+        return direct
+
+    candidates: list[dict[str, Any]] = []
+    for block in _extract_fenced_blocks(cleaned):
+        decoded = _decode_json_object(block)
+        if decoded is not None:
+            candidates.append(decoded)
+        else:
+            candidates.extend(_extract_balanced_json_objects(block))
+    preferred = _pick_preferred_object(candidates, preferred_keys)
+    if preferred is not None:
+        return preferred
+
+    # Some proxies truncate the closing fence even when the JSON body is complete.
+    unclosed = _UNCLOSED_FENCE_RE.search(cleaned)
+    if unclosed is not None:
+        tail = unclosed.group(1).strip()
+        decoded = _decode_json_object(tail)
+        if decoded is not None:
+            candidates.append(decoded)
+        else:
+            candidates.extend(_extract_balanced_json_objects(tail))
+        preferred = _pick_preferred_object(candidates, preferred_keys)
+        if preferred is not None:
+            return preferred
+
+    scanned = _extract_balanced_json_objects(cleaned)
+    preferred = _pick_preferred_object(scanned, preferred_keys)
+    if preferred is not None:
+        return preferred
+
+    all_objects = candidates or scanned
+    if all_objects:
+        # Return the decoded object so top-level validation reports the unexpected keys.
+        return all_objects[0]
+    raise WorkerOutputError("worker response was not valid JSON")
+
+
 def _structured_payload(result: Any) -> dict[str, Any]:
     parsed = getattr(result, "parsed", None)
-    if parsed is None and isinstance(result, Mapping):
-        parsed = result
-    if parsed is None:
-        text = getattr(result, "text", None)
-        if text:
-            try:
-                parsed = json.loads(text)
-            except (TypeError, ValueError) as exc:
-                raise WorkerOutputError("worker response was not valid JSON") from exc
-    if not isinstance(parsed, Mapping):
-        raise WorkerOutputError("worker response must be a JSON object")
-    return dict(parsed)
+    if parsed is not None:
+        if not isinstance(parsed, Mapping):
+            raise WorkerOutputError("worker response must be a JSON object")
+        return dict(parsed)
+    if isinstance(result, Mapping):
+        return dict(result)
+    text = getattr(result, "text", None)
+    if text is None or not str(text).strip():
+        raise WorkerOutputError("worker response was empty")
+    return _extract_json_object(str(text))
+
+
+def _validate_worker_payload(payload: Mapping[str, Any], *, worker: str) -> dict[str, Any]:
+    """Enforce top-level worker JSON shape so wrong root keys never look like zero items."""
+    if "candidates" not in payload:
+        keys = sorted(str(key) for key in payload.keys())
+        raise WorkerOutputError(
+            f"worker response missing required key 'candidates' (got keys: {keys})"
+        )
+    if not isinstance(payload["candidates"], list):
+        raise WorkerOutputError("worker response field 'candidates' must be a list")
+    normalized = dict(payload)
+    if worker == "worker1":
+        if "tracking_upserts" not in normalized or normalized["tracking_upserts"] is None:
+            normalized["tracking_upserts"] = []
+        elif not isinstance(normalized["tracking_upserts"], list):
+            raise WorkerOutputError("worker response field 'tracking_upserts' must be a list")
+    return normalized
 
 
 def _raw_candidate_count(result: Any) -> int | None:
@@ -280,10 +502,12 @@ def _normalize_candidate(
     require_draft: bool,
     valid_sources: Mapping[int, Any] | None = None,
 ) -> dict[str, Any]:
-    priority = str(candidate.get("priority") or "").strip()
+    priority = str(candidate.get("priority") or "").strip().lower()
     if priority not in ("regular", "high"):
         raise WorkerOutputError("candidate priority must be regular or high")
     refs = candidate.get("evidence_refs")
+    if isinstance(refs, str) and refs.strip():
+        refs = [refs]
     if not isinstance(refs, list) or not refs:
         raise WorkerOutputError("candidate evidence_refs must be a non-empty list")
     normalized_refs: list[str] = []
@@ -475,6 +699,75 @@ def _render_sources(items: list[dict], registry: SourceRegistry, snapshot_dir: P
     return "\n\n".join(blocks) + "\n"
 
 
+def _is_host_schema_error(exc: BaseException) -> bool:
+    """True only for schema/JSON rejection raised by the host structured-output layer."""
+    if isinstance(exc, json.JSONDecodeError):
+        return True
+    if not isinstance(exc, ValueError):
+        return False
+    message = str(exc).lower()
+    return "did not match schema" in message or "structured output" in message
+
+
+def _invoke_worker_llm(
+    llm: Any,
+    *,
+    wire_mode: str,
+    instructions: str,
+    system_prompt: str,
+    user_text: str,
+    json_schema: Mapping[str, Any],
+    schema_name: str,
+    timeout: float,
+    purpose: str,
+) -> Any:
+    """Invoke the worker using the requested wire strategy."""
+    if wire_mode == "prompt" and callable(getattr(llm, "complete", None)):
+        return llm.complete(
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_text},
+            ],
+            temperature=WORKER_TEMPERATURE,
+            timeout=timeout,
+            purpose=purpose,
+        )
+    if wire_mode == "json_object":
+        return llm.complete_structured(
+            instructions=instructions,
+            system_prompt=system_prompt,
+            input=[{"type": "text", "text": user_text}],
+            json_mode=True,
+            schema_name=schema_name,
+            temperature=WORKER_TEMPERATURE,
+            timeout=timeout,
+            purpose=purpose,
+        )
+    if wire_mode == "prompt":
+        # Compatibility fallback for minimal clients exposing only complete_structured.
+        return llm.complete_structured(
+            instructions=instructions,
+            system_prompt=system_prompt,
+            input=[{"type": "text", "text": user_text}],
+            json_mode=False,
+            json_schema=None,
+            schema_name=schema_name,
+            temperature=WORKER_TEMPERATURE,
+            timeout=timeout,
+            purpose=purpose,
+        )
+    return llm.complete_structured(
+        instructions=instructions,
+        system_prompt=system_prompt,
+        input=[{"type": "text", "text": user_text}],
+        json_schema=json_schema,
+        schema_name=schema_name,
+        temperature=WORKER_TEMPERATURE,
+        timeout=timeout,
+        purpose=purpose,
+    )
+
+
 def _call_worker(
     llm: Any,
     *,
@@ -482,12 +775,14 @@ def _call_worker(
     purpose: str,
     schema_name: str,
     instructions: str,
+    system_prompt: str,
     text: str,
     json_schema: Mapping[str, Any],
     timeout: float,
     run_id: str,
+    wire_mode: str = "json_schema",
 ) -> Any:
-    """Run one structured worker call with lifecycle logging around it."""
+    """Run one worker LLM call with lifecycle logging around it."""
     logger = log.logger("workers")
     log.info(
         logger,
@@ -497,16 +792,19 @@ def _call_worker(
         worker=worker,
         purpose=purpose,
         schema=schema_name,
+        mode=wire_mode,
         timeout_seconds=timeout,
     )
     started = monotonic()
     try:
-        response = llm.complete_structured(
+        response = _invoke_worker_llm(
+            llm,
+            wire_mode=wire_mode,
             instructions=instructions,
-            input=[{"type": "text", "text": text}],
+            system_prompt=system_prompt,
+            user_text=text,
             json_schema=json_schema,
             schema_name=schema_name,
-            temperature=WORKER_TEMPERATURE,
             timeout=timeout,
             purpose=purpose,
         )
@@ -519,6 +817,7 @@ def _call_worker(
             run_id=run_id,
             worker=worker,
             purpose=purpose,
+            mode=wire_mode,
             duration_ms=log.elapsed_ms(started),
         )
         raise
@@ -529,15 +828,68 @@ def _call_worker(
         run_id=run_id,
         worker=worker,
         purpose=purpose,
+        mode=wire_mode,
         duration_ms=log.elapsed_ms(started),
         candidate_count=_raw_candidate_count(response),
     )
     return response
 
 
+def _build_repair_user_text(
+    *,
+    worker: str,
+    original_user_text: str,
+    raw_text: str,
+    error_detail: str,
+) -> str:
+    """Build a bounded repair prompt for a single format-recovery attempt."""
+    empty_example = (
+        '{"tracking_upserts": [], "candidates": []}'
+        if worker == "worker1"
+        else '{"candidates": []}'
+    )
+    trimmed_raw = raw_text.strip()
+    if trimmed_raw:
+        if len(trimmed_raw) > MAX_REPAIR_RAW_CHARS:
+            trimmed_raw = trimmed_raw[:MAX_REPAIR_RAW_CHARS]
+        return "\n\n".join(
+            [
+                "Your previous response did not satisfy the required JSON output contract.",
+                f"Validation error: {error_detail}",
+                "Rewrite the previous response as a single raw JSON object only "
+                "(no markdown code fences and no commentary) matching the schema in the system prompt. "
+                f"If there are no actionable items, return {empty_example}.",
+                "## Previous response\n\n" + trimmed_raw,
+            ]
+        )
+    return "\n\n".join(
+        [
+            original_user_text.rstrip(),
+            "## Previous attempt validation error",
+            f"The previous response failed validation: {error_detail}",
+            "Return a single raw JSON object only (no markdown code fences and no commentary) "
+            f"matching the schema in the system prompt. Empty result: {empty_example}",
+        ]
+    )
+
+
+def _primary_and_retry_wire_modes(llm: Any, structured_output_mode: str) -> tuple[str, str | None]:
+    """Choose the initial wire mode and optional single-shot fallback mode."""
+    has_plain_complete = callable(getattr(llm, "complete", None))
+    if structured_output_mode == "prompt":
+        return "prompt", "prompt"
+    if structured_output_mode == "json_object":
+        return "json_object", ("prompt" if has_plain_complete else None)
+    if structured_output_mode == "json_schema":
+        return "json_schema", "json_schema"
+    # In auto mode, downgrade only when the client supports plain-text complete().
+    return "json_schema", ("prompt" if has_plain_complete else None)
+
+
 def _parse_worker_payload(response: Any, *, worker: str, run_id: str) -> dict[str, Any]:
     try:
-        return _structured_payload(response)
+        payload = _structured_payload(response)
+        return _validate_worker_payload(payload, worker=worker)
     except WorkerOutputError as exc:
         log.error_event(
             log.logger("workers"),
@@ -548,6 +900,153 @@ def _parse_worker_payload(response: Any, *, worker: str, run_id: str) -> dict[st
             worker=worker,
         )
         raise
+
+
+def _run_worker(
+    llm: Any,
+    *,
+    worker: str,
+    worker_kind: str,
+    purpose: str,
+    schema_name: str,
+    system_prompt: str,
+    user_text: str,
+    json_schema: Mapping[str, Any],
+    require_draft: bool,
+    valid_sources: Mapping[int, Any],
+    timeout: float,
+    run_id: str,
+    structured_output_mode: str,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Run one worker with strict top-level validation and at most one format repair retry."""
+    logger = log.logger("workers")
+    primary_mode, retry_mode = _primary_and_retry_wire_modes(llm, structured_output_mode)
+
+    first_error: BaseException | None = None
+    failure_reason = ""
+    raw_text = ""
+    payload: dict[str, Any] | None = None
+
+    try:
+        response = _call_worker(
+            llm,
+            worker=worker,
+            purpose=purpose,
+            schema_name=schema_name,
+            instructions=WORKER_STRUCTURED_INSTRUCTIONS,
+            system_prompt=system_prompt,
+            text=user_text,
+            json_schema=json_schema,
+            timeout=timeout,
+            run_id=run_id,
+            wire_mode=primary_mode,
+        )
+    except Exception as exc:
+        if not _is_host_schema_error(exc):
+            raise
+        first_error = exc
+        failure_reason = "schema_error"
+    else:
+        raw_text = str(getattr(response, "text", None) or "")
+        try:
+            payload = _validate_worker_payload(_structured_payload(response), worker=worker)
+        except WorkerOutputError as exc:
+            first_error = exc
+            failure_reason = (
+                "contract_failed"
+                if "missing required key" in str(exc) or "must be a list" in str(exc)
+                else "parse_failed"
+            )
+
+    if payload is None:
+        assert first_error is not None
+        if retry_mode is None:
+            wrapped = (
+                first_error
+                if isinstance(first_error, WorkerOutputError)
+                else WorkerOutputError(str(first_error))
+            )
+            log.error_event(
+                logger,
+                "worker.parse_failed",
+                wrapped,
+                stage="stage2",
+                run_id=run_id,
+                worker=worker,
+                mode=primary_mode,
+                reason=failure_reason,
+            )
+            raise wrapped from first_error
+
+        log.warning(
+            logger,
+            "worker.retry",
+            stage="stage2",
+            run_id=run_id,
+            worker=worker,
+            mode=retry_mode,
+            reason=failure_reason,
+            error_type=type(first_error).__name__,
+        )
+        repair_text = _build_repair_user_text(
+            worker=worker,
+            original_user_text=user_text,
+            raw_text=raw_text,
+            error_detail=str(first_error),
+        )
+        try:
+            retry_response = _call_worker(
+                llm,
+                worker=worker,
+                purpose=f"{purpose}_repair",
+                schema_name=schema_name,
+                instructions=WORKER_STRUCTURED_INSTRUCTIONS,
+                system_prompt=system_prompt,
+                text=repair_text,
+                json_schema=json_schema,
+                timeout=timeout,
+                run_id=run_id,
+                wire_mode=retry_mode,
+            )
+        except Exception as exc:
+            if not _is_host_schema_error(exc):
+                raise
+            wrapped = WorkerOutputError(str(exc))
+            log.error_event(
+                logger,
+                "worker.parse_failed",
+                wrapped,
+                stage="stage2",
+                run_id=run_id,
+                worker=worker,
+                mode=retry_mode,
+                reason="schema_error",
+            )
+            raise wrapped from exc
+        try:
+            payload = _validate_worker_payload(_structured_payload(retry_response), worker=worker)
+        except WorkerOutputError as exc:
+            log.error_event(
+                logger,
+                "worker.parse_failed",
+                exc,
+                stage="stage2",
+                run_id=run_id,
+                worker=worker,
+                mode=retry_mode,
+                reason="parse_failed",
+            )
+            raise
+
+    candidates = _normalize_candidates(
+        payload,
+        worker=worker,
+        worker_kind=worker_kind,
+        require_draft=require_draft,
+        valid_sources=valid_sources,
+        run_id=run_id,
+    )
+    return payload, candidates
 
 
 def _normalize_candidates(
@@ -678,19 +1177,27 @@ def _run_stage2(snapshot_result: Mapping[str, Any], *, llm_client: Any = None) -
     worker_timeout = float(
         snapshot_result.get("worker_timeout_seconds") or DEFAULT_WORKER_TIMEOUT_SECONDS
     )
+    structured_output_mode = normalize_structured_output_mode(
+        (snapshot_result.get("config") or {}).get("worker_structured_output")
+    )
 
-    worker1_response = _call_worker(
+    # Validate Worker 1 candidates before persisting tracking upserts or calling Worker 2
+    # so a malformed Worker 1 reply cannot leave partial tracking updates behind.
+    worker1_payload, worker1_candidates = _run_worker(
         llm,
         worker="worker1",
+        worker_kind="opportunities",
         purpose="proactive_worker1_opportunities",
         schema_name="worker1_opportunities_schema",
-        instructions=WORKER1_INSTRUCTIONS,
-        text=_worker1_input(snapshot_dir, Path(snapshot_result["preferences_path"])),
+        system_prompt=WORKER1_INSTRUCTIONS,
+        user_text=_worker1_input(snapshot_dir, Path(snapshot_result["preferences_path"])),
         json_schema=WORKER1_OPPORTUNITIES_SCHEMA,
+        require_draft=False,
+        valid_sources=registry.mapping,
         timeout=worker_timeout,
         run_id=run_id,
+        structured_output_mode=structured_output_mode,
     )
-    worker1_payload = _parse_worker_payload(worker1_response, worker="worker1", run_id=run_id)
     _apply_tracking_upserts(worker1_payload.get("tracking_upserts") or [], run_id=run_id)
 
     active_goals = storage.list_tracking_items(status="active")
@@ -702,34 +1209,20 @@ def _run_stage2(snapshot_result: Mapping[str, Any], *, llm_client: Any = None) -
     )
     snapshot_module._write_private_file(snapshot_dir / "tracking.md", updated_tracking)
 
-    worker2_response = _call_worker(
+    _, worker2_candidates = _run_worker(
         llm,
         worker="worker2",
+        worker_kind="prepared",
         purpose="proactive_worker2_prepared",
         schema_name="worker2_prepared_schema",
-        instructions=WORKER2_INSTRUCTIONS,
-        text=_worker2_input(snapshot_dir),
+        system_prompt=WORKER2_INSTRUCTIONS,
+        user_text=_worker2_input(snapshot_dir),
         json_schema=WORKER2_PREPARED_SCHEMA,
-        timeout=worker_timeout,
-        run_id=run_id,
-    )
-    worker2_payload = _parse_worker_payload(worker2_response, worker="worker2", run_id=run_id)
-
-    worker1_candidates = _normalize_candidates(
-        worker1_payload,
-        worker="worker1",
-        worker_kind="opportunities",
-        require_draft=False,
-        valid_sources=registry.mapping,
-        run_id=run_id,
-    )
-    worker2_candidates = _normalize_candidates(
-        worker2_payload,
-        worker="worker2",
-        worker_kind="prepared",
         require_draft=True,
         valid_sources=registry.mapping,
+        timeout=worker_timeout,
         run_id=run_id,
+        structured_output_mode=structured_output_mode,
     )
 
     item_num = 1
@@ -814,10 +1307,13 @@ def _run_stage2(snapshot_result: Mapping[str, Any], *, llm_client: Any = None) -
 
 
 __all__ = [
+    "DEFAULT_STRUCTURED_OUTPUT_MODE",
+    "STRUCTURED_OUTPUT_MODES",
     "SourceRegistry",
     "WorkerOutputError",
     "WORKER1_INSTRUCTIONS",
     "WORKER2_INSTRUCTIONS",
+    "normalize_structured_output_mode",
     "run_stage2",
     "set_host_llm",
 ]

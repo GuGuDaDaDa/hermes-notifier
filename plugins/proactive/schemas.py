@@ -175,9 +175,8 @@ CANDIDATE_SCHEMA = {
 
 
 WORKER1_OPPORTUNITIES_SCHEMA = {
-    "name": "worker1_opportunities_schema",
     "type": "object",
-    "required": ["tracking_upserts", "candidates"],
+    "required": ["candidates"],
     "properties": {
         "tracking_upserts": {
             "type": "array",
@@ -193,13 +192,7 @@ WORKER1_OPPORTUNITIES_SCHEMA = {
                         "type": "string",
                         "enum": ["on_track", "waiting", "stalled", "time_sensitive"],
                     },
-                    "source_ref": {
-                        "anyOf": [
-                            {"type": "string"},
-                            {"type": "array", "items": {"type": "string"}},
-                            {"type": "null"},
-                        ],
-                    },
+                    "source_ref": {"type": "string"},
                 },
             },
         },
@@ -219,7 +212,6 @@ PREPARED_CANDIDATE_SCHEMA = {
 
 
 WORKER2_PREPARED_SCHEMA = {
-    "name": "worker2_prepared_schema",
     "type": "object",
     "required": ["candidates"],
     "properties": {

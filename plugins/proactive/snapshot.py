@@ -42,6 +42,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "max_message_chars": 1500,
     "max_earlier_chars": 20000,
     "worker_timeout_seconds": 120,
+    "worker_structured_output": "auto",
     "log_level": "INFO",
     "memory_source": "auto",
     "memory_limit": 5,
@@ -298,6 +299,11 @@ def _build_config(home: Path, overrides: Mapping[str, Any] | None) -> dict[str, 
         config.get("cron_schedule") or DEFAULT_CONFIG["cron_schedule"]
     ).strip()
     config["log_level"] = log.normalize_level(config.get("log_level"))
+    from . import workers
+
+    config["worker_structured_output"] = workers.normalize_structured_output_mode(
+        config.get("worker_structured_output")
+    )
     return config
 
 
