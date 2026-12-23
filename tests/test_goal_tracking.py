@@ -163,6 +163,8 @@ class GoalTrackingTestCase(unittest.TestCase):
         self.assertEqual(schema["retention_days"]["default"], 14)
         self.assertEqual(schema["max_message_chars"]["default"], 1500)
         self.assertEqual(schema["max_earlier_chars"]["default"], 20000)
+        self.assertEqual(schema["worker_structured_output"]["type"], "string")
+        self.assertEqual(schema["worker_structured_output"]["default"], "auto")
         self.assertEqual(schema["memory_source"]["type"], "string")
         self.assertEqual(schema["memory_source"]["default"], "auto")
         self.assertEqual(schema["memory_limit"]["type"], "integer")

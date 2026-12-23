@@ -789,6 +789,49 @@ class RunLoggingTestCase(unittest.TestCase):
         self.assertIn("error_type=WorkerOutputError", failed)
         self._assert_no_canary(captured, canary)
 
+    def test_worker_retry_event_redacts_raw_response_and_exception_text(self):
+        now = self._stage2_now()
+        self._seed_conversation(now)
+        canary = "CANARY-retry-secret"
+
+        class DualRetryLlm:
+            def __init__(self):
+                self.structured_calls = 0
+                self.complete_calls = 0
+
+            def complete_structured(self, **kwargs):
+                self.structured_calls += 1
+                if self.structured_calls == 1:
+                    raise ValueError(
+                        f"Plugin LLM structured output did not match schema: {canary}"
+                    )
+                return SimpleNamespace(
+                    parsed={"candidates": []},
+                    text='{"candidates": []}',
+                    content_type="json",
+                )
+
+            def complete(self, **kwargs):
+                self.complete_calls += 1
+                return SimpleNamespace(text='{"tracking_upserts": [], "candidates": []}')
+
+        llm = DualRetryLlm()
+        with self._capture() as captured:
+            result = self.snapshot.run_tick(
+                hermes_home=self.home,
+                now_utc=now,
+                llm_client=llm,
+                force=True,
+                config=self._config(),
+            )
+        self.assertEqual(result["candidate_count"], 0)
+        retry = self._event(captured, "worker.retry")
+        self.assertIn("worker=worker1", retry)
+        self.assertIn("mode=prompt", retry)
+        self.assertIn("reason=schema_error", retry)
+        self.assertIn("error_type=ValueError", retry)
+        self._assert_no_canary(captured, canary)
+
     def test_invalid_evidence_ref_is_logged_at_the_normalize_stage(self):
         now = self._stage2_now()
         self._seed_conversation(now)

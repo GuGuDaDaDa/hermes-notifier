@@ -50,6 +50,44 @@ class StructuredLlmRecorder:
         )
 
 
+class DualModeLlmRecorder:
+    """Test double exposing both complete_structured and plain complete."""
+
+    def __init__(self, structured_responders=None, complete_responders=None):
+        self._structured_responders = list(structured_responders or [])
+        self._complete_responders = list(complete_responders or [])
+        self.structured_calls = []
+        self.complete_calls = []
+
+    def complete_structured(self, **kwargs):
+        self.structured_calls.append(kwargs)
+        index = len(self.structured_calls) - 1
+        responder = self._structured_responders[index]
+        value = responder(kwargs) if callable(responder) else responder
+        if isinstance(value, BaseException):
+            raise value
+        if isinstance(value, SimpleNamespace):
+            return value
+        return SimpleNamespace(
+            parsed=value,
+            text=json.dumps(value, ensure_ascii=False),
+            content_type="json",
+        )
+
+    def complete(self, **kwargs):
+        self.complete_calls.append(kwargs)
+        index = len(self.complete_calls) - 1
+        responder = self._complete_responders[index]
+        value = responder(kwargs) if callable(responder) else responder
+        if isinstance(value, BaseException):
+            raise value
+        if isinstance(value, SimpleNamespace):
+            return value
+        return SimpleNamespace(
+            text=value if isinstance(value, str) else json.dumps(value, ensure_ascii=False),
+        )
+
+
 def input_text(call):
     blocks = call["input"]
     parts = []
@@ -288,8 +326,11 @@ class ResearchWorkersAndSourcesTestCase(unittest.TestCase):
         )
         return now_utc, window_start, previous_watermark
 
-    def _run_tick(self, llm):
+    def _run_tick(self, llm, extra_config=None):
         now_utc, window_start, previous_watermark = self._prepare_home()
+        cfg = {"memory_source": "builtin"}
+        if extra_config:
+            cfg.update(extra_config)
         output = io.StringIO()
         with contextlib.redirect_stdout(output):
             result = self.snapshot.run_tick(
@@ -297,7 +338,7 @@ class ResearchWorkersAndSourcesTestCase(unittest.TestCase):
                 now_utc=now_utc,
                 llm_client=llm,
                 force=True,
-                config={"memory_source": "builtin"},
+                config=cfg,
             )
         return result, output.getvalue(), now_utc, window_start, previous_watermark
 
@@ -611,6 +652,239 @@ class ResearchWorkersAndSourcesTestCase(unittest.TestCase):
         self.assertIn("Candidates: 1", stdout)
         self.assertIn("[item:1] 需要主 Agent 复核的候选", stdout)
         self.assertIn("proactivity_read", stdout)
+
+    def test_prompts_and_schemas_carry_explicit_contracts_without_nonstandard_keys(self):
+        self.assertIn('"tracking_upserts"', self.workers.WORKER1_INSTRUCTIONS)
+        self.assertIn('"candidates"', self.workers.WORKER1_INSTRUCTIONS)
+        self.assertIn('{"tracking_upserts": [], "candidates": []}', self.workers.WORKER1_INSTRUCTIONS)
+        self.assertIn('"items"', self.workers.WORKER1_INSTRUCTIONS)
+        self.assertIn('"candidates"', self.workers.WORKER2_INSTRUCTIONS)
+        self.assertIn('"draft"', self.workers.WORKER2_INSTRUCTIONS)
+        self.assertIn('{"candidates": []}', self.workers.WORKER2_INSTRUCTIONS)
+
+        w1_schema = self.workers.WORKER1_OPPORTUNITIES_SCHEMA
+        w2_schema = self.workers.WORKER2_PREPARED_SCHEMA
+        self.assertNotIn("name", w1_schema)
+        self.assertNotIn("name", w2_schema)
+        self.assertEqual(w1_schema["required"], ["candidates"])
+        source_ref_schema = w1_schema["properties"]["tracking_upserts"]["items"]["properties"]["source_ref"]
+        self.assertNotIn("anyOf", source_ref_schema)
+        self.assertEqual(source_ref_schema, {"type": "string"})
+
+        llm = StructuredLlmRecorder([{"tracking_upserts": [], "candidates": []}, {"candidates": []}])
+        self._run_tick(llm)
+        first, second = llm.calls
+        self.assertIn("Output format reminder", input_text(first))
+        self.assertIn('{"tracking_upserts": [], "candidates": []}', input_text(first))
+        self.assertIn("Output format reminder", input_text(second))
+        self.assertIn('{"candidates": []}', input_text(second))
+        self.assertIn('"tracking_upserts"', first["system_prompt"])
+        self.assertIn('"draft"', second["system_prompt"])
+
+    def test_structured_payload_extracts_wrapped_json_and_preserves_commas_in_strings(self):
+        fenced = SimpleNamespace(
+            parsed=None,
+            text='```json\n{"tracking_upserts": [], "candidates": []}\n```',
+        )
+        self.assertEqual(
+            self.workers._structured_payload(fenced),
+            {"tracking_upserts": [], "candidates": []},
+        )
+
+        reasoning_and_prose = SimpleNamespace(
+            parsed=None,
+            text=(
+                "<think>Let me double check {\"items\": []}</think>\n"
+                "Sure, here is the JSON result:\n"
+                "```json\n"
+                '{"tracking_upserts": [], "candidates": [{"title": "kept,}", "priority": "HIGH", '
+                '"relevant_until": "2026-11-10T12:00:00+08:00", "why_it_matters": "check [a,]", '
+                '"evidence_refs": "[source:1]", "proposed_action": "ask", "what_remains": "wait",},],}\n'
+                "```\n"
+                "Done."
+            ),
+        )
+        payload = self.workers._structured_payload(reasoning_and_prose)
+        self.assertEqual(len(payload["candidates"]), 1)
+        self.assertEqual(payload["candidates"][0]["title"], "kept,}")
+        self.assertEqual(payload["candidates"][0]["why_it_matters"], "check [a,]")
+
+        unclosed_fence = SimpleNamespace(
+            parsed=None,
+            text='Here you go:\n```json\n{"candidates": []}',
+        )
+        self.assertEqual(self.workers._structured_payload(unclosed_fence), {"candidates": []})
+
+        validated = self.workers._validate_worker_payload({"candidates": []}, worker="worker1")
+        self.assertEqual(validated["tracking_upserts"], [])
+
+        normalized = self.workers._normalize_candidate(
+            payload["candidates"][0],
+            require_draft=False,
+            valid_sources={1: {}},
+        )
+        self.assertEqual(normalized["priority"], "high")
+        self.assertEqual(normalized["evidence_refs"], ["[source:1]"])
+
+    def test_wrong_root_key_fails_closed_instead_of_silently_committing_zero_candidates(self):
+        llm = StructuredLlmRecorder([{"items": []}])
+        with self.assertRaises(self.workers.WorkerOutputError) as ctx:
+            self._run_tick(llm)
+        self.assertIn("candidates", str(ctx.exception))
+        self.assertIn("items", str(ctx.exception))
+        self.assertEqual(len(llm.calls), 1)
+
+    def test_worker1_failure_leaves_tracking_untouched_and_skips_worker2(self):
+        now_utc, _, _ = self._prepare_home()
+        before = self._tracking("existing-goal")
+        bad_worker1 = {
+            "tracking_upserts": [
+                {
+                    "goal_id": "existing-goal",
+                    "title": "不应落库的更新",
+                    "description": "不应落库的描述",
+                    "summary": "不应落库的摘要",
+                    "momentum_status": "stalled",
+                }
+            ],
+            "candidates": [
+                {
+                    "title": "无效证据引用",
+                    "priority": "high",
+                    "relevant_until": "2026-11-10T12:00:00+08:00",
+                    "why_it_matters": "测试校验顺序。",
+                    "evidence_refs": ["[source:999999]"],
+                    "proposed_action": "无",
+                    "what_remains": "无",
+                }
+            ],
+        }
+        llm = StructuredLlmRecorder([bad_worker1, {"candidates": []}])
+        with self.assertRaises(self.workers.WorkerOutputError):
+            self.snapshot.run_tick(
+                hermes_home=self.home,
+                now_utc=now_utc,
+                llm_client=llm,
+                force=True,
+                config={"memory_source": "builtin"},
+            )
+        self.assertEqual(len(llm.calls), 1)
+        self.assertEqual(self._tracking("existing-goal"), before)
+
+    def test_auto_mode_falls_back_to_plain_complete_on_host_schema_error(self):
+        llm = DualModeLlmRecorder(
+            structured_responders=[
+                ValueError(
+                    "Plugin LLM structured output did not match schema: "
+                    "'candidates' is a required property"
+                ),
+                {"candidates": []},
+            ],
+            complete_responders=[
+                '```json\n{"tracking_upserts": [], "candidates": []}\n```',
+            ],
+        )
+        result, stdout, _, _, _ = self._run_tick(llm)
+        self.assertEqual(result["candidate_count"], 0)
+        self.assertEqual(stdout.splitlines()[-1], '{"wakeAgent": false}')
+        self.assertEqual(len(llm.structured_calls), 2)
+        self.assertEqual(len(llm.complete_calls), 1)
+        messages = llm.complete_calls[0]["messages"]
+        self.assertEqual(messages[0]["role"], "system")
+        self.assertIsInstance(messages[0]["content"], str)
+        self.assertEqual(messages[1]["role"], "user")
+        self.assertIsInstance(messages[1]["content"], str)
+        self.assertNotIn("response_format", llm.complete_calls[0])
+
+    def test_auto_mode_repairs_wrong_root_key_via_compact_complete_call(self):
+        llm = DualModeLlmRecorder(
+            structured_responders=[
+                SimpleNamespace(parsed=None, text='```json\n{"items": []}\n```'),
+                {"candidates": []},
+            ],
+            complete_responders=['{"tracking_upserts": [], "candidates": []}'],
+        )
+        result, stdout, _, _, _ = self._run_tick(llm)
+        self.assertEqual(result["candidate_count"], 0)
+        self.assertEqual(stdout.splitlines()[-1], '{"wakeAgent": false}')
+        self.assertEqual(len(llm.structured_calls), 2)
+        self.assertEqual(len(llm.complete_calls), 1)
+        repair_user = llm.complete_calls[0]["messages"][1]["content"]
+        self.assertIn("candidates", repair_user)
+        self.assertIn("items", repair_user)
+        self.assertNotIn("飞书独有对话内容XYZ", repair_user)
+
+    def test_auto_mode_retry_is_bounded(self):
+        failing_llm = DualModeLlmRecorder(
+            structured_responders=[SimpleNamespace(parsed=None, text='{"items": []}')],
+            complete_responders=['{"still_wrong": []}'],
+        )
+        with self.assertRaises(self.workers.WorkerOutputError):
+            self._run_tick(failing_llm)
+        self.assertEqual(len(failing_llm.structured_calls), 1)
+        self.assertEqual(len(failing_llm.complete_calls), 1)
+
+    def test_auto_mode_never_retries_timeouts(self):
+        timeout_llm = DualModeLlmRecorder(
+            structured_responders=[TimeoutError("gateway timeout")],
+            complete_responders=['{"tracking_upserts": [], "candidates": []}'],
+        )
+        with self.assertRaises(TimeoutError):
+            self._run_tick(timeout_llm)
+        self.assertEqual(len(timeout_llm.structured_calls), 1)
+        self.assertEqual(len(timeout_llm.complete_calls), 0)
+
+    def test_prompt_mode_uses_plain_complete_and_retries_once(self):
+        prompt_llm = DualModeLlmRecorder(
+            complete_responders=[
+                '```json\n{"items": []}\n```',
+                '{"tracking_upserts": [], "candidates": []}',
+                '{"candidates": []}',
+            ],
+        )
+        result, _, _, _, _ = self._run_tick(
+            prompt_llm, extra_config={"worker_structured_output": "prompt"}
+        )
+        self.assertEqual(result["candidate_count"], 0)
+        self.assertEqual(len(prompt_llm.structured_calls), 0)
+        self.assertEqual(len(prompt_llm.complete_calls), 3)
+
+    def test_json_object_mode_omits_schema_and_falls_back_to_complete(self):
+        json_obj_llm = DualModeLlmRecorder(
+            structured_responders=[
+                SimpleNamespace(parsed=None, text='{"items": []}'),
+                {"candidates": []},
+            ],
+            complete_responders=['{"tracking_upserts": [], "candidates": []}'],
+        )
+        self._run_tick(json_obj_llm, extra_config={"worker_structured_output": "json_object"})
+        self.assertTrue(json_obj_llm.structured_calls[0]["json_mode"])
+        self.assertNotIn("json_schema", json_obj_llm.structured_calls[0])
+        self.assertEqual(len(json_obj_llm.complete_calls), 1)
+
+    def test_json_schema_mode_retries_without_downgrading_wire_mode(self):
+        strict_llm = DualModeLlmRecorder(
+            structured_responders=[
+                SimpleNamespace(parsed=None, text='{"items": []}'),
+                {"tracking_upserts": [], "candidates": []},
+                {"candidates": []},
+            ],
+            complete_responders=[],
+        )
+        self._run_tick(strict_llm, extra_config={"worker_structured_output": "json_schema"})
+        self.assertEqual(len(strict_llm.structured_calls), 3)
+        self.assertEqual(len(strict_llm.complete_calls), 0)
+        self.assertIs(
+            strict_llm.structured_calls[1]["json_schema"],
+            self.workers.WORKER1_OPPORTUNITIES_SCHEMA,
+        )
+
+    def test_invalid_structured_output_mode_normalizes_to_auto(self):
+        self.assertEqual(self.workers.normalize_structured_output_mode("PROMPT"), "prompt")
+        self.assertEqual(self.workers.normalize_structured_output_mode("json_object"), "json_object")
+        self.assertEqual(self.workers.normalize_structured_output_mode("json_schema"), "json_schema")
+        self.assertEqual(self.workers.normalize_structured_output_mode("unknown"), "auto")
+        self.assertEqual(self.workers.normalize_structured_output_mode(""), "auto")
 
 
 if __name__ == "__main__":
