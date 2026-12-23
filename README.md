@@ -92,12 +92,12 @@ hermes proactive tick --force
 你可以通过配置文件定义 Agent 的行为边界：
 
 - **自然语言偏好（`<HERMES_HOME>/PROACTIVE_PREFERENCES.md`）**：定义活跃时间窗、语气风格（如克制、简洁）、合并发送规则以及不干扰特定已有 Cron 任务的约束。
-- **参数化配置（Desktop Settings / `config.yaml`）**：在 Hermes Desktop 的 **Settings → Plugins → proactive** 中可调整 `active_window`、`timezone`、`retention_days`（快照保留天数，默认 14 天）、`memory_source` 等运行参数。
+- **参数化配置（Desktop Settings / `config.yaml`）**：在 Hermes Desktop 的 **Settings → Plugins → proactive** 中可调整 `active_window`、`timezone`、`retention_days`（快照保留天数，默认 14 天）、`memory_source`、`worker_structured_output`（Stage 2 结构化输出策略，默认 `auto`，可选 `auto`/`json_schema`/`json_object`/`prompt`）等运行参数。
 
 ## 开发与验证
 
 ```bash
-# 运行完整自动化测试（115 个用例）
+# 运行完整自动化测试（128 个用例）
 python3 -m unittest discover -s tests -v
 
 # 执行 Hermes 官方插件规范自检
